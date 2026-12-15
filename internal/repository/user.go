@@ -3,14 +3,17 @@ package repository
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"suseoaa/internal/model"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 仅当键的值与传入的 token 一致时才删除，防止超时误删他人后置标记
@@ -22,15 +25,39 @@ else
 end
 `)
 
+const defaultRefreshDays uint = 15
+
+type cachedRefreshToken struct {
+	UserID    uint64    `json:"user_id"`
+	Device    string    `json:"device"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
 type UserRepository struct {
-	DB  *gorm.DB
-	Rdb *redis.Client
+	DB          *gorm.DB
+	Rdb         *redis.Client
+	RefreshDays uint
 }
 
-func NewUserRepository(db *gorm.DB, rdb *redis.Client) *UserRepository {
+func refreshTokenKey(token string) string {
+	return fmt.Sprintf("refresh_token:%s", token)
+}
+
+func (u *UserRepository) refreshTTL() time.Duration {
+	if u.RefreshDays > 0 {
+		return time.Duration(u.RefreshDays) * 24 * time.Hour
+	}
+	return time.Duration(defaultRefreshDays) * 24 * time.Hour
+}
+
+func NewUserRepository(db *gorm.DB, rdb *redis.Client, refreshDays ...uint) *UserRepository {
+	days := defaultRefreshDays
+	if len(refreshDays) > 0 && refreshDays[0] > 0 {
+		days = refreshDays[0]
+	}
 	return &UserRepository{
-		DB:  db,
-		Rdb: rdb,
+		DB:          db,
+		Rdb:         rdb,
+		RefreshDays: days,
 	}
 }
 
@@ -201,89 +228,129 @@ func (u *UserRepository) GetDepartmentIDAndRoleIDByID(ctx context.Context, id ui
 	return user.Department.ID, user.Role.ID, nil
 }
 
-func (u *UserRepository) SaveRefreshToken(ctx context.Context, id uint64, device string, token string, times uint) error {
-	key := fmt.Sprintf("%d-%s", id, device)
-	err := u.Rdb.Set(ctx, key, token, time.Duration(times)*time.Hour*24).Err()
-	if err != nil {
-		return errors.New("存入redis失败，" + err.Error())
+func (u *UserRepository) SaveRefreshToken(ctx context.Context, id uint64, device string, token string) error {
+	ttl := u.refreshTTL()
+
+	var existing model.RefreshToken
+	oldToken := ""
+	if err := u.DB.WithContext(ctx).
+		Select("token").
+		Where("user_id = ? AND device = ?", id, device).
+		First(&existing).Error; err == nil {
+		oldToken = existing.Token
 	}
+	now := time.Now()
 	res := model.RefreshToken{
-		Device: device,
-		Token:  token,
-		UserID: id,
+		UserID:    id,
+		Device:    device,
+		Token:     token,
+		UpdatedAt: now,
 	}
-	err1 := u.DB.WithContext(ctx).Where(model.RefreshToken{UserID: id, Device: device}).
-		Assign(model.RefreshToken{Token: token}).
-		FirstOrCreate(&res).Error
-	if err1 != nil {
-		return errors.New("更新refresh表失败")
+	if err := u.DB.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "user_id"}, {Name: "device"}},
+		DoUpdates: clause.AssignmentColumns([]string{"token", "updated_at"}),
+	}).Create(&res).Error; err != nil {
+		return errors.New("更新 refresh 表失败")
+	}
+
+	data, err := json.Marshal(cachedRefreshToken{
+		UserID:    id,
+		Device:    device,
+		UpdatedAt: now,
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "序列化 refresh_token缓存失败", "user_id", id, "err", err)
+		return nil
+	}
+	pipe := u.Rdb.Pipeline()
+	if oldToken != "" && oldToken != token {
+		pipe.Del(ctx, refreshTokenKey(oldToken))
+	}
+	pipe.Del(ctx, fmt.Sprintf("%d-%s", id, device))
+	pipe.Set(ctx, refreshTokenKey(token), data, ttl)
+
+	if _, err := pipe.Exec(ctx); err != nil {
+		slog.WarnContext(ctx, "写入 refresh_token 缓存失败", "user_id", id, "device", device, "err", err)
 	}
 	return nil
 }
 
 func (u *UserRepository) DeleteRefreshToken(ctx context.Context, id uint64, device string) error {
-	key := fmt.Sprintf("%d-%s", id, device)
-	err := u.Rdb.Del(ctx, key).Err()
-	if err != nil {
-		return errors.New("redis删除失败")
+	var existing model.RefreshToken
+	oldToken := ""
+	if err := u.DB.WithContext(ctx).
+		Select("token").
+		Where("user_id = ? AND device = ? ", id, device).
+		First(&existing).Error; err == nil {
+		oldToken = existing.Token
 	}
-	err1 := u.DB.WithContext(ctx).Where("user_id = ? AND device = ? ", id, device).Delete(&model.RefreshToken{}).Error
-	if err1 != nil {
+	if err := u.DB.WithContext(ctx).
+		Where("user_id = ? AND device = ?", id, device).
+		Delete(&model.RefreshToken{}).Error; err != nil {
 		return errors.New("refresh表删除失败")
+	}
+	keys := []string{fmt.Sprintf("%d-%s", id, device)}
+	if oldToken != "" {
+		keys = append(keys, refreshTokenKey(oldToken))
+	}
+	if err := u.Rdb.Del(ctx, keys...).Err(); err != nil {
+		slog.WarnContext(ctx, "删除 refresh_token 缓存失败", "user_id", id, "device", device, "err", err)
 	}
 	return nil
 }
 
-func (u *UserRepository) GetRefreshToken(ctx context.Context, id uint64, device string) (string, error) {
-	key := fmt.Sprintf("%d-%s", id, device)
-	token, err := u.Rdb.Get(ctx, key).Result()
-	if err == nil {
-		return token, nil
-	}
-	if !errors.Is(err, redis.Nil) {
-		return "", errors.New("获取refresh_token失败: " + err.Error())
-	}
-
-	// Redis 缓存未命中（例如 Redis 重启或键过期），回源查询 MySQL
-	var record model.RefreshToken
-	dbErr := u.DB.WithContext(ctx).Where("user_id = ? AND device = ?", id, device).First(&record).Error
-	if dbErr != nil {
-		if errors.Is(dbErr, gorm.ErrRecordNotFound) {
-			return "", errors.New("refresh_token不存在或者过期")
-		}
-		return "", errors.New("获取refresh_token失败: " + dbErr.Error())
-	}
-
-	// 回填 Redis，保证下次读取走缓存
-	_ = u.Rdb.Set(ctx, key, record.Token, 15*24*time.Hour).Err()
-
-	return record.Token, nil
-}
-
 func (u *UserRepository) GetRefreshTokenByToken(ctx context.Context, token string) (*model.RefreshToken, error) {
-	var record model.RefreshToken
-	dbErr := u.DB.WithContext(ctx).Where("token = ?", token).First(&record).Error
-	if dbErr != nil {
-		if errors.Is(dbErr, gorm.ErrRecordNotFound) {
+	if token == "" {
+		return nil, errors.New("refresh_token不存在或者过期")
+	}
+	ttl := u.refreshTTL()
+	key := refreshTokenKey(token)
+
+	cachedBytes, err := u.Rdb.Get(ctx, key).Bytes()
+	if err == nil {
+		var cached cachedRefreshToken
+		var unmarshalErr error
+		if unmarshalErr = json.Unmarshal(cachedBytes, &cached); unmarshalErr == nil {
+			if time.Until(cached.UpdatedAt.Add(ttl)) > 0 {
+				return &model.RefreshToken{
+					UserID:    cached.UserID,
+					Device:    cached.Device,
+					Token:     token,
+					UpdatedAt: cached.UpdatedAt,
+				}, nil
+			}
+			_ = u.Rdb.Del(ctx, key).Err()
+			_ = u.DB.WithContext(ctx).Where("token = ?", token).Delete(&model.RefreshToken{}).Error
 			return nil, errors.New("refresh_token不存在或者过期")
 		}
-		return nil, errors.New("获取refresh_token失败: " + dbErr.Error())
+		slog.WarnContext(ctx, "解析 refresh_token缓存失败，降级回源，MySQL", "err", unmarshalErr)
+	} else if !errors.Is(err, redis.Nil) {
+		slog.WarnContext(ctx, "读取 refresh_token缓存失败，降级回源，MySQL", "err", err)
 	}
+	//缓存未命中，走 MySQL
 
-	// 校验 Redis：检查此用户在当前设备上的最新 token 是否仍然是此 token（防单端多设备顶号或过期）
-	key := fmt.Sprintf("%d-%s", record.UserID, record.Device)
-	cachedToken, err := u.Rdb.Get(ctx, key).Result()
-	if err == nil {
-		if cachedToken != token {
-			return nil, errors.New("账号已在其他设备登录或已失效")
+	var record model.RefreshToken
+	if err := u.DB.WithContext(ctx).Where("token = ? ", token).First(&record).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errors.New("refresh_token不存在或者过期")
 		}
-	} else if errors.Is(err, redis.Nil) {
-		// Redis 缓存未命中（例如 Redis 重启或键过期），回填 Redis
-		_ = u.Rdb.Set(ctx, key, record.Token, 15*24*time.Hour).Err()
-	} else {
-		return nil, errors.New("获取refresh_token失败: " + err.Error())
+		return nil, errors.New("获取 refresh_token失败：" + err.Error())
+	}
+	remaining := time.Until(record.UpdatedAt.Add(ttl))
+	if remaining <= 0 {
+		_ = u.DB.WithContext(ctx).Where("id = ?", record.ID).Delete(&model.RefreshToken{}).Error
+		return nil, errors.New("refresh_token不存在或者过期")
 	}
 
+	if data, marshalErr := json.Marshal(cachedRefreshToken{
+		UserID:    record.UserID,
+		Device:    record.Device,
+		UpdatedAt: record.UpdatedAt,
+	}); marshalErr == nil {
+		if setErr := u.Rdb.Set(ctx, key, data, remaining).Err(); setErr != nil {
+			slog.WarnContext(ctx, "回填 refresh_token 缓存失败", "user_id", record.UserID, "device", record.Device, "err", setErr)
+		}
+	}
 	return &record, nil
 }
 
@@ -351,10 +418,10 @@ func (u *UserRepository) GetUserList(ctx context.Context, keyword string, depart
 	now := time.Now()
 	for _, user := range users {
 		userInfo := model.UserInfo{
-			UserID:    user.ID,
-			StudentID: user.StudentID,
-			Username:  user.Username,
-			Name:      user.Name,
+			UserID:      user.ID,
+			StudentID:   user.StudentID,
+			Username:    user.Username,
+			Name:        user.Name,
 			Avatar:      model.Avatar{URI: user.Avatar},
 			Email:       user.Email,
 			Grade:       user.Grade,
@@ -405,15 +472,6 @@ func (u *UserRepository) DeleteVerificationCode(ctx context.Context, id uint64, 
 	return nil
 }
 
-func (u *UserRepository) SetCooldown(ctx context.Context, id uint64, cooldown time.Duration) error {
-	key := fmt.Sprintf("%d-CoolDown", id)
-	err := u.Rdb.Set(ctx, key, "cooldown", cooldown).Err()
-	if err != nil {
-		return errors.New("设置失败" + err.Error())
-	}
-	return nil
-}
-
 func (u *UserRepository) SetCooldownNX(ctx context.Context, id uint64, token string, cooldown time.Duration) (bool, error) {
 	key := fmt.Sprintf("%d-CoolDown", id)
 	success, err := u.Rdb.SetNX(ctx, key, token, cooldown).Result()
@@ -426,18 +484,6 @@ func (u *UserRepository) SetCooldownNX(ctx context.Context, id uint64, token str
 func (u *UserRepository) DeleteCooldown(ctx context.Context, token string, id uint64) error {
 	key := fmt.Sprintf("%d-CoolDown", id)
 	return releaseCooldownScript.Run(ctx, u.Rdb, []string{key}, token).Err()
-}
-
-func (u *UserRepository) CheckCooldown(ctx context.Context, id uint64) (bool, error) {
-	key := fmt.Sprintf("%d-CoolDown", id)
-	_, err := u.Rdb.Get(ctx, key).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return false, nil
-		}
-		return false, errors.New("检查冷却时间失败: " + err.Error())
-	}
-	return true, nil
 }
 
 // 安全校验验证码
@@ -563,19 +609,6 @@ func (u *UserRepository) GetUserMapByUserIDs(ctx context.Context, ids []uint64) 
 	return res, nil
 }
 
-func (u *UserRepository) GetDepartmentByUserIDs(ctx context.Context, userIDs []uint64) (map[uint64]uint64, error) {
-	result := make(map[uint64]uint64)
-	var users []*model.User
-	err := u.DB.WithContext(ctx).Where("id IN (?)", userIDs).Find(&users).Error
-	if err != nil {
-		return nil, err
-	}
-	for _, value := range users {
-		result[value.ID] = value.DepartmentID
-	}
-	return result, nil
-}
-
 func (u *UserRepository) FindUsersByIDs(ctx context.Context, ids []uint64) ([]model.User, error) {
 	if len(ids) == 0 {
 		return []model.User{}, nil
@@ -585,37 +618,11 @@ func (u *UserRepository) FindUsersByIDs(ctx context.Context, ids []uint64) ([]mo
 	return users, err
 }
 
-func (u *UserRepository) CheckUserIsHave(ctx context.Context, id uint64) error {
-	var count int64
-	err := u.DB.WithContext(ctx).Model(&model.User{}).Where("id = ? ", id).Count(&count).Error
-	if err != nil {
-		return err
-	}
-	if count == 0 {
-		return errors.New("用户不存在")
-	}
-	return nil
-}
-
 func (u *UserRepository) DeleteUserByID(ctx context.Context, id uint64) error {
-	// 1. 查询该用户在各设备的 RefreshToken，并在 Redis 中同步清理
 	var tokens []model.RefreshToken
 	_ = u.DB.WithContext(ctx).Where("user_id = ?", id).Find(&tokens).Error
-	for _, t := range tokens {
-		key := fmt.Sprintf("%d-%s", id, t.Device)
-		_ = u.Rdb.Del(ctx, key).Err()
-	}
 
-	// 2. 清理 Redis 中可能残留的各场景验证码与冷却时间
-	_ = u.Rdb.Del(ctx,
-		fmt.Sprintf("%d-reset_passwordVerificationCode", id),
-		fmt.Sprintf("%d-delete_userVerificationCode", id),
-		fmt.Sprintf("%d-cancel_deleteVerificationCode", id),
-		fmt.Sprintf("%d-CoolDown", id),
-	).Err()
-
-	// 3. 事务删除该用户的 refresh_tokens 并软删除用户
-	return u.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := u.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("user_id = ?", id).Delete(&model.RefreshToken{}).Error; err != nil {
 			return err
 		}
@@ -628,6 +635,22 @@ func (u *UserRepository) DeleteUserByID(ctx context.Context, id uint64) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	keys := []string{
+		fmt.Sprintf("%d-reset_passwordVerificationCode", id),
+		fmt.Sprintf("%d-delete_userVerificationCode", id),
+		fmt.Sprintf("%d-cancel_deleteVerificationCode", id),
+		fmt.Sprintf("%d-CoolDown", id),
+	}
+	for _, t := range tokens {
+		keys = append(keys, refreshTokenKey(t.Token), fmt.Sprintf("%d-%s", id, t.Device))
+	}
+	if err = u.Rdb.Del(ctx, keys...).Err(); err != nil {
+		slog.WarnContext(ctx, "删号后清理 Redis 缓存失败", "user_id", id, "err", err)
+	}
+	return nil
 }
 
 func (u *UserRepository) SetScheduledDeleteAt(ctx context.Context, id uint64, scheduledDeleteAt *time.Time) error {

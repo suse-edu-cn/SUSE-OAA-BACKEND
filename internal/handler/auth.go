@@ -32,7 +32,7 @@ func (a *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	user, refreshToken, err := a.UserService.Login(ctx, req, a.JwtRefreshTime)
+	user, refreshToken, err := a.UserService.Login(ctx, req)
 	if err != nil {
 		response.BadRequest(c, err.Error())
 		return

@@ -32,7 +32,7 @@ func main() {
 		panic(err)
 	}
 
-	repo := repository.NewUserRepository(db, rdb)
+	repo := repository.NewUserRepository(db, rdb, Config.Jwt.RefreshTime)
 	roleRepo := repository.NewRoleRepository(db)
 	departmentRepo := repository.NewDepartmentRepository(db)
 	announcementRepo := repository.NewAnnouncementRepository(db)

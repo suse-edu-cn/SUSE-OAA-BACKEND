@@ -97,7 +97,7 @@ func (u *UserService) Register(ctx context.Context, req request.RegisterReq) err
 	return nil
 }
 
-func (u *UserService) Login(ctx context.Context, req request.LoginReq, refreshTime uint) (model.User, string, error) {
+func (u *UserService) Login(ctx context.Context, req request.LoginReq) (model.User, string, error) {
 	user, err := u.Repo.FindUserByAccount(ctx, req.Account)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -108,7 +108,7 @@ func (u *UserService) Login(ctx context.Context, req request.LoginReq, refreshTi
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
 		return model.User{}, "", errors.New("密码错误")
 	}
-	refreshToken, err := u.SaveRefreshToken(ctx, user.ID, req.Device, refreshTime)
+	refreshToken, err := u.SaveRefreshToken(ctx, user.ID, req.Device)
 	if err != nil {
 		return model.User{}, "", err
 	}
@@ -146,9 +146,9 @@ func (u *UserService) getAvatarURL(ctx context.Context, avatar string) (string, 
 	return resolveAvatarURL(ctx, u.File.ImgStorage, targetAvatar)
 }
 
-func (u *UserService) SaveRefreshToken(ctx context.Context, id uint64, device string, time uint) (string, error) {
+func (u *UserService) SaveRefreshToken(ctx context.Context, id uint64, device string) (string, error) {
 	token := uuid.NewV7().String()
-	err := u.Repo.SaveRefreshToken(ctx, id, device, token, time)
+	err := u.Repo.SaveRefreshToken(ctx, id, device, token)
 	if err != nil {
 		return "", err
 	}
@@ -161,14 +161,6 @@ func (u *UserService) DeleteRefreshToken(ctx context.Context, id uint64, device 
 		return err
 	}
 	return nil
-}
-
-func (u *UserService) GetRefreshToken(ctx context.Context, id uint64, device string) (string, error) {
-	token, err := u.Repo.GetRefreshToken(ctx, id, device)
-	if err != nil {
-		return "", err
-	}
-	return token, nil
 }
 
 func (u *UserService) GetRefreshTokenByToken(ctx context.Context, token string) (*model.RefreshToken, error) {

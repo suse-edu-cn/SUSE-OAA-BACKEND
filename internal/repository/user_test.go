@@ -5,14 +5,20 @@ import (
 	"testing"
 	"time"
 
+	"suseoaa/internal/model"
+
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func setupTestUserRepo(t *testing.T) (*UserRepository, *miniredis.Miniredis) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{
-		Addr: mr.Addr(),
+		Addr:        mr.Addr(),
+		MaxRetries:  -1,
+		DialTimeout: 200 * time.Millisecond,
 	})
 	t.Cleanup(func() {
 		_ = rdb.Close()
@@ -167,5 +173,227 @@ func TestCooldown_LuaCASRelease(t *testing.T) {
 	acquired, err = repo.SetCooldownNX(ctx, userID, tokenB, time.Minute)
 	if err != nil || !acquired {
 		t.Fatalf("expected acquire success after release, got: %v, %v", acquired, err)
+	}
+}
+
+func setupTestUserRepoWithDB(t *testing.T, refreshDays ...uint) (*UserRepository, *gorm.DB, *miniredis.Miniredis) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite in-memory db: %v", err)
+	}
+	if err := db.AutoMigrate(&model.User{}, &model.RefreshToken{}); err != nil {
+		t.Fatalf("failed to migrate tables: %v", err)
+	}
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{
+		Addr:        mr.Addr(),
+		MaxRetries:  -1,
+		DialTimeout: 200 * time.Millisecond,
+	})
+	t.Cleanup(func() {
+		_ = rdb.Close()
+	})
+
+	repo := NewUserRepository(db, rdb, refreshDays...)
+	return repo, db, mr
+}
+
+// 5. 测试 Redis 命中时零 MySQL 查询直接返回
+func TestRefreshToken_RedisHitWithoutDB(t *testing.T) {
+	repo, db, _ := setupTestUserRepoWithDB(t, 15)
+	ctx := context.Background()
+
+	if err := repo.SaveRefreshToken(ctx, 2001, "web", "tok-redis-hit"); err != nil {
+		t.Fatalf("SaveRefreshToken failed: %v", err)
+	}
+
+	// 故意删除 DB 记录：如果 GetRefreshTokenByToken 先查 Redis，应该依然命中返回
+	if err := db.Where("token = ?", "tok-redis-hit").Delete(&model.RefreshToken{}).Error; err != nil {
+		t.Fatalf("failed to delete db row: %v", err)
+	}
+
+	rec, err := repo.GetRefreshTokenByToken(ctx, "tok-redis-hit")
+	if err != nil {
+		t.Fatalf("expected Redis hit, got err: %v", err)
+	}
+	if rec.UserID != 2001 || rec.Device != "web" || rec.Token != "tok-redis-hit" {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+}
+
+// 6. 测试同设备重登（顶号）时旧 token 缓存立即失效，且 DB 仅保留一条记录
+func TestRefreshToken_SameDeviceKickOldToken(t *testing.T) {
+	repo, db, mr := setupTestUserRepoWithDB(t, 15)
+	ctx := context.Background()
+
+	if err := repo.SaveRefreshToken(ctx, 2002, "android", "tok-old"); err != nil {
+		t.Fatalf("save old token failed: %v", err)
+	}
+	if err := repo.SaveRefreshToken(ctx, 2002, "android", "tok-new"); err != nil {
+		t.Fatalf("save new token failed: %v", err)
+	}
+
+	// 旧 token 缓存必须被删除且校验失败
+	if mr.Exists(refreshTokenKey("tok-old")) {
+		t.Fatalf("expected old token key to be deleted from redis")
+	}
+	if _, err := repo.GetRefreshTokenByToken(ctx, "tok-old"); err == nil {
+		t.Fatalf("expected old token to be rejected")
+	}
+
+	// 新 token 必须有效
+	rec, err := repo.GetRefreshTokenByToken(ctx, "tok-new")
+	if err != nil || rec.UserID != 2002 {
+		t.Fatalf("expected new token valid, got rec=%+v err=%v", rec, err)
+	}
+
+	// 同设备在 DB 中只能有一条记录（验证 OnConflict upsert）
+	var count int64
+	db.Model(&model.RefreshToken{}).Where("user_id = ? AND device = ?", 2002, "android").Count(&count)
+	if count != 1 {
+		t.Fatalf("expected 1 db row for same user+device, got %d", count)
+	}
+}
+
+// 7. 测试 Redis 重启丢缓存后回源 MySQL，且按剩余有效期回填（不再续满 15 天）
+func TestRefreshToken_CacheMissFallbackAndRemainingTTL(t *testing.T) {
+	repo, db, mr := setupTestUserRepoWithDB(t, 15)
+	ctx := context.Background()
+
+	if err := repo.SaveRefreshToken(ctx, 2003, "web", "tok-miss"); err != nil {
+		t.Fatalf("SaveRefreshToken failed: %v", err)
+	}
+
+	// 模拟 5 天前签发 + Redis 重启清空
+	fiveDaysAgo := time.Now().Add(-5 * 24 * time.Hour)
+	if err := db.Model(&model.RefreshToken{}).Where("token = ?", "tok-miss").UpdateColumn("updated_at", fiveDaysAgo).Error; err != nil {
+		t.Fatalf("update updated_at failed: %v", err)
+	}
+	mr.FlushAll()
+
+	rec, err := repo.GetRefreshTokenByToken(ctx, "tok-miss")
+	if err != nil {
+		t.Fatalf("expected MySQL fallback success, got err: %v", err)
+	}
+	if rec.UserID != 2003 || rec.Device != "web" {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+
+	// 回填后的 TTL 应接近剩余 10 天（9~11 天），而非重新续满 15 天
+	ttl := mr.TTL(refreshTokenKey("tok-miss"))
+	if ttl < 9*24*time.Hour || ttl > 11*24*time.Hour {
+		t.Fatalf("expected refilled TTL around 10 days, got %v", ttl)
+	}
+}
+
+// 8. 测试过期 token 不会从 MySQL 复活，且会清理库中陈旧记录
+func TestRefreshToken_ExpiredDoesNotRevive(t *testing.T) {
+	repo, db, mr := setupTestUserRepoWithDB(t, 15)
+	ctx := context.Background()
+
+	if err := repo.SaveRefreshToken(ctx, 2004, "web", "tok-expired"); err != nil {
+		t.Fatalf("SaveRefreshToken failed: %v", err)
+	}
+
+	// 模拟 16 天前签发 + Redis 已到期消失
+	sixteenDaysAgo := time.Now().Add(-16 * 24 * time.Hour)
+	if err := db.Model(&model.RefreshToken{}).Where("token = ?", "tok-expired").UpdateColumn("updated_at", sixteenDaysAgo).Error; err != nil {
+		t.Fatalf("update updated_at failed: %v", err)
+	}
+	mr.FlushAll()
+
+	_, err := repo.GetRefreshTokenByToken(ctx, "tok-expired")
+	if err == nil || err.Error() != "refresh_token不存在或者过期" {
+		t.Fatalf("expected expired error, got: %v", err)
+	}
+	if mr.Exists(refreshTokenKey("tok-expired")) {
+		t.Fatalf("expired token must not be written back to redis")
+	}
+
+	var count int64
+	db.Model(&model.RefreshToken{}).Where("token = ?", "tok-expired").Count(&count)
+	if count != 0 {
+		t.Fatalf("expected expired db record to be deleted, got count=%d", count)
+	}
+}
+
+// 9. 测试 Redis 宕机时读/写/删均自动降级到 MySQL，不阻断主流程
+func TestRefreshToken_RedisDownFallbackToMySQL(t *testing.T) {
+	repo, _, mr := setupTestUserRepoWithDB(t, 15)
+	ctx := context.Background()
+
+	if err := repo.SaveRefreshToken(ctx, 2005, "web", "tok-down-1"); err != nil {
+		t.Fatalf("SaveRefreshToken failed: %v", err)
+	}
+
+	// 模拟 Redis 宕机
+	mr.Close()
+
+	// 读：降级 MySQL 依然通过
+	rec, err := repo.GetRefreshTokenByToken(ctx, "tok-down-1")
+	if err != nil || rec.UserID != 2005 {
+		t.Fatalf("expected MySQL fallback when Redis down, got rec=%+v err=%v", rec, err)
+	}
+
+	// 写：先写 MySQL，Redis 失败降级不报错
+	if err := repo.SaveRefreshToken(ctx, 2005, "web", "tok-down-2"); err != nil {
+		t.Fatalf("expected SaveRefreshToken degrade gracefully when Redis down, got: %v", err)
+	}
+
+	// 删：先删 MySQL，Redis 失败降级不报错，且后续校验立即失效
+	if err := repo.DeleteRefreshToken(ctx, 2005, "web"); err != nil {
+		t.Fatalf("expected DeleteRefreshToken degrade gracefully when Redis down, got: %v", err)
+	}
+	if _, err := repo.GetRefreshTokenByToken(ctx, "tok-down-2"); err == nil {
+		t.Fatalf("expected token rejected after logout even with Redis down")
+	}
+}
+
+// 10. 测试多端登出与删号后彻底清理 Redis + MySQL
+func TestRefreshToken_LogoutAndDeleteUserCleanup(t *testing.T) {
+	repo, db, mr := setupTestUserRepoWithDB(t, 15)
+	ctx := context.Background()
+
+	user := model.User{
+		StudentID: "20240001",
+		Username:  "testuser",
+		Name:      "测试用户",
+		Email:     "test@example.com",
+		Password:  "hashed",
+		Grade:     2024,
+	}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("create user failed: %v", err)
+	}
+
+	if err := repo.SaveRefreshToken(ctx, user.ID, "web", "tok-web"); err != nil {
+		t.Fatalf("save web token failed: %v", err)
+	}
+	if err := repo.SaveRefreshToken(ctx, user.ID, "android", "tok-android"); err != nil {
+		t.Fatalf("save android token failed: %v", err)
+	}
+
+	// 单端登出 web：只失效 web，不影响 android
+	if err := repo.DeleteRefreshToken(ctx, user.ID, "web"); err != nil {
+		t.Fatalf("DeleteRefreshToken failed: %v", err)
+	}
+	if _, err := repo.GetRefreshTokenByToken(ctx, "tok-web"); err == nil {
+		t.Fatalf("expected web token invalidated after logout")
+	}
+	if _, err := repo.GetRefreshTokenByToken(ctx, "tok-android"); err != nil {
+		t.Fatalf("expected android token still valid, got: %v", err)
+	}
+
+	// 删号：彻底清理所有剩余设备 token（DB + Redis）
+	if err := repo.DeleteUserByID(ctx, user.ID); err != nil {
+		t.Fatalf("DeleteUserByID failed: %v", err)
+	}
+	if mr.Exists(refreshTokenKey("tok-android")) {
+		t.Fatalf("expected android token removed from redis after DeleteUserByID")
+	}
+	if _, err := repo.GetRefreshTokenByToken(ctx, "tok-android"); err == nil {
+		t.Fatalf("expected android token invalid after DeleteUserByID")
 	}
 }
