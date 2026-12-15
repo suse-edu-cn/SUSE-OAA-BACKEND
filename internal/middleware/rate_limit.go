@@ -2,8 +2,6 @@ package middleware
 
 import (
 	"log/slog"
-	"net"
-	"strings"
 	"time"
 
 	"suseoaa/pkg/logger"
@@ -27,41 +25,6 @@ end
 return current
 `)
 
-// GetRealClientIP 提取客户端真实 IP
-// 优先提取 CDN / 反向代理透传头（Ali-CDN-Real-IP, X-Real-IP, X-Forwarded-For），兜底使用 c.ClientIP()
-func GetRealClientIP(c *gin.Context) string {
-	if c == nil || c.Request == nil {
-		return ""
-	}
-
-	// 1. 阿里云 CDN 专用回源头
-	if ip := strings.TrimSpace(c.GetHeader("Ali-CDN-Real-IP")); ip != "" {
-		if parsed := net.ParseIP(ip); parsed != nil {
-			return parsed.String()
-		}
-	}
-
-	// 2. 常见反向代理头 X-Real-IP
-	if ip := strings.TrimSpace(c.GetHeader("X-Real-IP")); ip != "" {
-		if parsed := net.ParseIP(ip); parsed != nil {
-			return parsed.String()
-		}
-	}
-
-	// 3. 标准代理链 X-Forwarded-For（取首个有效客户端 IP）
-	if xff := strings.TrimSpace(c.GetHeader("X-Forwarded-For")); xff != "" {
-		for _, rawIP := range strings.Split(xff, ",") {
-			clientIP := strings.TrimSpace(rawIP)
-			if parsed := net.ParseIP(clientIP); parsed != nil {
-				return parsed.String()
-			}
-		}
-	}
-
-	// 4. Gin 原生兜底
-	return c.ClientIP()
-}
-
 func RateLimit(rdb *redis.Client, scene string, limit int64, window time.Duration) gin.HandlerFunc {
 	windowSeconds := int64(window.Seconds())
 	if windowSeconds <= 0 {
@@ -69,7 +32,7 @@ func RateLimit(rdb *redis.Client, scene string, limit int64, window time.Duratio
 	}
 
 	return func(c *gin.Context) {
-		ip := GetRealClientIP(c)
+		ip := c.ClientIP()
 		key := "ratelimit:" + scene + ":" + ip
 		ctx := c.Request.Context()
 

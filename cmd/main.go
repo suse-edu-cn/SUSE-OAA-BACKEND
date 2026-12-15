@@ -104,7 +104,7 @@ func main() {
 		healthHandler,
 		oAuthHandler)
 
-	r := router.RouterInit(totalHandler, rdb, Config.Server.TrustedProxies)
+	r := router.RouterInit(totalHandler, rdb, Config.Server.TrustedProxies, Config.Server.TrustedPlatform)
 
 	srv := &http.Server{
 		Addr:    Config.Server.Host + ":" + Config.Server.Port,
