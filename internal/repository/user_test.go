@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -395,5 +397,130 @@ func TestRefreshToken_LogoutAndDeleteUserCleanup(t *testing.T) {
 	}
 	if _, err := repo.GetRefreshTokenByToken(ctx, "tok-android"); err == nil {
 		t.Fatalf("expected android token invalid after DeleteUserByID")
+	}
+}
+
+// 11. 测试高并发重放正确验证码：20 个协程同时提交正确码，严格只能成功 1 次
+func TestVerifyAndConsume_ConcurrentReplayOnlyOnce(t *testing.T) {
+	repo, _ := setupTestUserRepo(t)
+	ctx := context.Background()
+	const userID = uint64(3001)
+	const scene = "reset_password"
+	const validCode = "998877"
+
+	if err := repo.SaveVerificationCode(ctx, userID, validCode, scene, 5*time.Minute); err != nil {
+		t.Fatalf("SaveVerificationCode failed: %v", err)
+	}
+
+	const workers = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var successCount atomic.Int64
+	var expiredCount atomic.Int64
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			err := repo.VerifyAndConsumeVerificationCode(ctx, userID, scene, validCode, 5)
+			if err == nil {
+				successCount.Add(1)
+			} else if err.Error() == "验证码错误或已失效" {
+				expiredCount.Add(1)
+			} else {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if successCount.Load() != 1 || expiredCount.Load() != workers-1 {
+		t.Fatalf("expected 1 success and %d expired, got success=%d expired=%d",
+			workers-1, successCount.Load(), expiredCount.Load())
+	}
+}
+
+// 12. 测试高并发爆破熔断：50 个协程同时猜错码，严格在第 5 次熔断，其余 45 次直接判定已失效
+func TestVerifyAndConsume_ConcurrentBruteForceFuse(t *testing.T) {
+	repo, mr := setupTestUserRepo(t)
+	ctx := context.Background()
+	const userID = uint64(3002)
+	const scene = "reset_password"
+	const validCode = "112233"
+
+	if err := repo.SaveVerificationCode(ctx, userID, validCode, scene, 5*time.Minute); err != nil {
+		t.Fatalf("SaveVerificationCode failed: %v", err)
+	}
+
+	const workers = 50
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var wrongCount atomic.Int64
+	var fuseCount atomic.Int64
+	var expiredCount atomic.Int64
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			err := repo.VerifyAndConsumeVerificationCode(ctx, userID, scene, "000000", 5)
+			if err == nil {
+				t.Errorf("wrong code must never succeed")
+				return
+			}
+			switch err.Error() {
+			case "验证码错误":
+				wrongCount.Add(1)
+			case "验证码错误次数过多，已作废，请重新获取":
+				fuseCount.Add(1)
+			case "验证码错误或已失效":
+				expiredCount.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if wrongCount.Load() != 4 || fuseCount.Load() != 1 || expiredCount.Load() != workers-5 {
+		t.Fatalf("expected wrong=4 fuse=1 expired=%d, got wrong=%d fuse=%d expired=%d",
+			workers-5, wrongCount.Load(), fuseCount.Load(), expiredCount.Load())
+	}
+	if mr.Exists("3002-reset_passwordVerificationCode") || mr.Exists("3002-reset_passwordVerificationCode-Fails") {
+		t.Fatalf("expected both codeKey and failKey deleted after fuse")
+	}
+}
+
+// 13. 测试重发新验证码时自动清零旧失败计数
+func TestSaveVerificationCode_ResetsFailCounter(t *testing.T) {
+	repo, mr := setupTestUserRepo(t)
+	ctx := context.Background()
+	const userID = uint64(3003)
+	const scene = "delete_user"
+
+	_ = repo.SaveVerificationCode(ctx, userID, "111111", scene, 5*time.Minute)
+	for i := 0; i < 4; i++ {
+		_ = repo.VerifyAndConsumeVerificationCode(ctx, userID, scene, "000000", 5)
+	}
+
+	// 重新发送新验证码：必须清理掉之前的 4 次失败记录
+	if err := repo.SaveVerificationCode(ctx, userID, "222222", scene, 5*time.Minute); err != nil {
+		t.Fatalf("SaveVerificationCode failed: %v", err)
+	}
+	if mr.Exists("3003-delete_userVerificationCode-Fails") {
+		t.Fatalf("expected fail counter reset when saving a new verification code")
+	}
+
+	// 拿新验证码输错 1 次：不应触发 5 次熔断，之后输正确码仍应通过
+	err := repo.VerifyAndConsumeVerificationCode(ctx, userID, scene, "000000", 5)
+	if err == nil || err.Error() != "验证码错误" {
+		t.Fatalf("expected single wrong attempt error, got: %v", err)
+	}
+	if err := repo.VerifyAndConsumeVerificationCode(ctx, userID, scene, "222222", 5); err != nil {
+		t.Fatalf("expected new valid code to succeed, got: %v", err)
 	}
 }

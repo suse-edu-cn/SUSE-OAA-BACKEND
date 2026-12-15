@@ -2,7 +2,6 @@ package repository
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +23,34 @@ else
     return 0
 end
 `)
+
+var verifyAndConsumeCodeScript = redis.NewScript(`
+    local expected = redis.call("GET", KEYS[1])
+    if not expected then
+        return 0
+    end
+
+    if expected == ARGV[1] then
+        redis.call("DEL", KEYS[1], KEYS[2])
+        return 1
+    end
+
+    local fails = redis.call("INCR", KEYS[2])
+    if fails == 1 or redis.call("PTTL", KEYS[2]) < 0 then
+        local pttl = redis.call("PTTL", KEYS[1])
+        if pttl > 0 then
+            redis.call("PEXPIRE", KEYS[2], pttl)
+        end
+    end
+
+    local maxFails = tonumber(ARGV[2])
+    if maxFails and fails >= maxFails then
+        redis.call("DEL", KEYS[1], KEYS[2])
+        return -2
+    end
+
+    return -1
+    `)
 
 const defaultRefreshDays uint = 15
 
@@ -447,26 +474,22 @@ func (u *UserRepository) GetUserList(ctx context.Context, keyword string, depart
 }
 
 func (u *UserRepository) SaveVerificationCode(ctx context.Context, id uint64, code string, types string, expire time.Duration) error {
-	key := fmt.Sprintf("%d-%sVerificationCode", id, types)
-	err := u.Rdb.Set(ctx, key, code, expire).Err()
-	if err != nil {
-		return errors.New("存入redis失败," + err.Error())
+	codeKey := fmt.Sprintf("%d-%sVerificationCode", id, types)
+	failKey := fmt.Sprintf("%d-%sVerificationCode-Fails", id, types)
+	pipe := u.Rdb.Pipeline()
+	pipe.Set(ctx, codeKey, code, expire)
+	pipe.Del(ctx, failKey)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return errors.New("存入 Redis 失败，" + err.Error())
 	}
 	return nil
 }
-
-func (u *UserRepository) GetVerificationCode(ctx context.Context, id uint64, types string) (string, error) {
-	key := fmt.Sprintf("%d-%sVerificationCode", id, types)
-	code, err := u.Rdb.Get(ctx, key).Result()
-	if err != nil {
-		return "", errors.New("获取验证码失败，" + err.Error())
-	}
-	return code, nil
-}
-
 func (u *UserRepository) DeleteVerificationCode(ctx context.Context, id uint64, types string) error {
-	key := fmt.Sprintf("%d-%sVerificationCode", id, types)
-	if err := u.Rdb.Del(ctx, key).Err(); err != nil {
+	codeKey := fmt.Sprintf("%d-%sVerificationCode", id, types)
+	failKey := fmt.Sprintf("%d-%sVerificationCode-Fails", id, types)
+	pipe := u.Rdb.Pipeline()
+	pipe.Del(ctx, codeKey, failKey)
+	if _, err := pipe.Exec(ctx); err != nil {
 		return errors.New("删除验证码失败，" + err.Error())
 	}
 	return nil
@@ -490,36 +513,20 @@ func (u *UserRepository) DeleteCooldown(ctx context.Context, token string, id ui
 func (u *UserRepository) VerifyAndConsumeVerificationCode(ctx context.Context, id uint64, types string, inputCode string, maxFails int64) error {
 	codeKey := fmt.Sprintf("%d-%sVerificationCode", id, types)
 	failKey := fmt.Sprintf("%d-%sVerificationCode-Fails", id, types)
-	// 1. 获取真实验证码
-	expectedCode, err := u.Rdb.Get(ctx, codeKey).Result()
+	res, err := verifyAndConsumeCodeScript.Run(ctx, u.Rdb, []string{codeKey, failKey}, inputCode, maxFails).Int64()
 	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return errors.New("验证码错误或已失效")
-		}
-		return errors.New("获取验证码失败: " + err.Error())
+		return errors.New("校验验证码失败: " + err.Error())
 	}
-	// 2. 恒定时间比对
-	if subtle.ConstantTimeCompare([]byte(expectedCode), []byte(inputCode)) != 1 {
-		// 校验失败，累计失败次数
-		fails, incrErr := u.Rdb.Incr(ctx, failKey).Result()
-		if incrErr == nil {
-			if fails == 1 {
-				// 获取验证码剩余的 TTL，让失败计数器与验证码同步过期
-				if ttl, ttlErr := u.Rdb.TTL(ctx, codeKey).Result(); ttlErr == nil && ttl > 0 {
-					_ = u.Rdb.Expire(ctx, failKey, ttl).Err()
-				}
-			}
-			// 连续输错 5 次，立即销毁验证码
-			if fails >= maxFails {
-				_ = u.Rdb.Del(ctx, codeKey, failKey).Err()
-				return errors.New("验证码错误次数过多，已作废，请重新获取")
-			}
-		}
+	switch res {
+	case 1:
+		return nil
+	case 0:
+		return errors.New("验证码错误或已失效")
+	case -2:
+		return errors.New("验证码错误次数过多，已作废，请重新获取")
+	default:
 		return errors.New("验证码错误")
 	}
-	// 3. 校验成功，销毁验证码与失败计数器
-	_ = u.Rdb.Del(ctx, codeKey, failKey).Err()
-	return nil
 }
 
 func (u *UserRepository) BatchUserInfoList(ctx context.Context, items []model.UpdateUserItems) error {
