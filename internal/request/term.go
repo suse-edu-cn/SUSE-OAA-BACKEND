@@ -7,7 +7,7 @@ import (
 
 // -----------------------------------------------------------
 // 招新换届
-var shanghaiLocation, _ = time.LoadLocation("Asia/Shanghai")
+var shanghaiLocation = time.FixedZone("Asia/Shanghai", 8*60*60)
 
 type CreateTermReq struct {
 	Year        uint64     `json:"year" binding:"required"`

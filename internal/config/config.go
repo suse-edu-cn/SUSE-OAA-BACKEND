@@ -28,11 +28,12 @@ type Mysql struct {
 	ConnMaxIdleTimeMinute int    `mapstructure:"conn_max_idle_time_minute"`
 }
 type Server struct {
-	Port            string   `mapstructure:"port"`
-	Host            string   `mapstructure:"host"`
-	Mode            string   `mapstructure:"mode"`
-	TrustedProxies  []string `mapstructure:"trusted_proxies"`
-	TrustedPlatform string   `mapstructure:"trusted_platform"`
+	Port               string   `mapstructure:"port"`
+	Host               string   `mapstructure:"host"`
+	Mode               string   `mapstructure:"mode"`
+	TrustedProxies     []string `mapstructure:"trusted_proxies"`
+	TrustedPlatform    string   `mapstructure:"trusted_platform"`
+	CORSAllowedOrigins []string `mapstructure:"cors_allowed_origins"`
 }
 
 type Jwt struct {

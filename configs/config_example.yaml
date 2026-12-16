@@ -9,6 +9,8 @@ server:
     - "127.0.0.1"
     - "::1"
   trusted_platform: ""
+  cors_allowed_origins:
+    - "https://suseoaa.com"
 
 mysql:
   host: ""

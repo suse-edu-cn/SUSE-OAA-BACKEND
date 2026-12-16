@@ -2,6 +2,9 @@ package utils
 
 import (
 	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestGenerateAndParseToken(t *testing.T) {
@@ -70,5 +73,30 @@ func TestParseToken_Malformed(t *testing.T) {
 	_, err := ParseToken("not-a-valid-jwt-token", "secret")
 	if err == nil {
 		t.Fatal("expected error for malformed token, but got nil")
+	}
+}
+
+func TestParseToken_RejectsNonHS256Algorithm(t *testing.T) {
+	secret := "test-secret-key-12345"
+	claims := MyClaims{
+		Name:      "攻击者",
+		UserID:    9999,
+		StudentID: "20249999",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			Issuer:    "OAA",
+		},
+	}
+
+	// 即使使用完全相同的 secret，改用 HS512 签发也必须被算法白名单拦截
+	token := jwt.NewWithClaims(jwt.SigningMethodHS512, claims)
+	tokenStr, err := token.SignedString([]byte(secret))
+	if err != nil {
+		t.Fatalf("SignedString failed: %v", err)
+	}
+
+	if _, err := ParseToken(tokenStr, secret); err == nil {
+		t.Fatal("expected ParseToken to reject non-HS256 algorithm, got nil")
 	}
 }

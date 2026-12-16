@@ -1,6 +1,7 @@
 package router
 
 import (
+	"suseoaa/internal/config"
 	"time"
 
 	"suseoaa/internal/handler"
@@ -16,21 +17,21 @@ type Router struct {
 	JwtExpire uint64
 }
 
-func RouterInit(total *handler.TotalHandler, rdb *redis.Client, trustedProxies []string, trustedPlatform ...string) *gin.Engine {
+func RouterInit(total *handler.TotalHandler, rdb *redis.Client, serverConfig config.Server) *gin.Engine {
 	r := gin.New()
 
-	if len(trustedProxies) > 0 {
-		_ = r.SetTrustedProxies(trustedProxies)
+	if len(serverConfig.TrustedProxies) > 0 {
+		_ = r.SetTrustedProxies(serverConfig.TrustedProxies)
 	} else {
 		_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
 	}
-	if len(trustedPlatform) > 0 && trustedPlatform[0] != "" {
-		r.TrustedPlatform = trustedPlatform[0]
+	if len(serverConfig.TrustedPlatform) > 0 && serverConfig.TrustedPlatform != "" {
+		r.TrustedPlatform = serverConfig.TrustedPlatform
 	}
 	r.Use(middleware.Trace())
 	r.Use(middleware.AccessLog())
 	r.Use(gin.Recovery())
-	r.Use(middleware.CORS())
+	r.Use(middleware.CORS(serverConfig.CORSAllowedOrigins...))
 
 	r.GET("/livez", total.Health.Livez)
 	r.GET("/healthz", total.Health.Healthz)

@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"suseoaa/internal/config"
 	"suseoaa/internal/handler"
 
 	"github.com/gin-gonic/gin"
@@ -27,7 +28,7 @@ func TestRouter_HealthzAndLivez(t *testing.T) {
 		OAuth: &handler.OAuthHandler{},
 	}
 
-	r := RouterInit(total, nil, nil)
+	r := RouterInit(total, nil, config.Server{})
 
 	// Case 1: GET /livez
 	w1 := httptest.NewRecorder()

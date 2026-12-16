@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"suseoaa/internal/config"
 	"suseoaa/internal/handler"
 	"suseoaa/internal/service"
 	"suseoaa/pkg/utils"
@@ -40,7 +41,7 @@ func TestRouter_OpenIDConfigurationAndJWKS(t *testing.T) {
 		OAuth:  oauthHandler,
 	}
 
-	r := RouterInit(total, nil, nil)
+	r := RouterInit(total, nil, config.Server{})
 
 	// Test 1: GET /.well-known/openid-configuration
 	w1 := httptest.NewRecorder()
